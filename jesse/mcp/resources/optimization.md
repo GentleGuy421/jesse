@@ -1,10 +1,10 @@
 # Hyperparameter Optimization via MCP
 
-Optimization tunes a strategy's `hyperparameters()` to maximize an objective
-(Sharpe by default) on a **training** window, and reports each candidate's
-**out-of-sample** performance on a separate **testing** window. The train/test
-split is the whole point: it lets you tell a genuinely good parameter set apart
-from one that's overfit to the training data.
+Optimization tunes a strategy's `hyperparameters()` using an objective
+(Sharpe by default) measured on both a **training** window and a separate
+**testing/validation** window. Fitness is driven by the weaker of the two
+periods and penalizes training-to-testing degradation, preventing a strong
+in-sample result from hiding weak generalization.
 
 It answers: "what parameter values work best for this strategy, and do they hold
 up on data they weren't tuned on?"
@@ -33,15 +33,15 @@ up on data they weren't tuned on?"
 | Concept | What it means |
 |---|---|
 | **Training window** | `training_start_date` → `training_finish_date`. The in-sample period the optimizer tunes on. |
-| **Testing window** | `testing_start_date` → `testing_finish_date`. The out-of-sample period each candidate is re-evaluated on (not used for tuning). Conventionally `testing_start_date == training_finish_date` (contiguous), but any non-overlapping ranges are fine. |
+| **Testing window** | `testing_start_date` → `testing_finish_date`. The validation period used in generalization-aware fitness. Because it affects ranking, use a later untouched holdout window for final evaluation. Conventionally `testing_start_date == training_finish_date` (contiguous), but any non-overlapping ranges are fine. |
 | **objective_function** | What to maximize. One of `sharpe` (default), `calmar`, `sortino`, `omega`, `serenity`, `smart sharpe`, `smart sortino`. |
 | **trials** | Trials **per hyperparameter**. Total trials = `n_hyperparameters × trials`. With 2 hyperparameters and `trials=200`, the optimizer runs 400 trials. Lower it (e.g. 20–50) for a quick exploratory run. |
 | **best_candidates** | The ranked top parameter sets, each with training AND testing metrics. |
 
 ## Interpreting best_candidates (overfit detection)
 
-Each finished session exposes `best_candidates`, ranked best-first by the
-objective on the training window. The critical read is **training vs testing**:
+Each finished session exposes `best_candidates`, ranked best-first by a
+generalization-aware fitness score. The critical read is **training vs testing**:
 
 | Pattern | Verdict |
 |---|---|
@@ -51,15 +51,15 @@ objective on the training window. The critical read is **training vs testing**:
 | Weak on training but strong on testing | Usually luck on the test window; treat with suspicion, prefer consistency. |
 
 Each candidate carries:
-- `rank` (`#1` is best by the training objective), `trial`, `params` (the tuned
+- `rank` (`#1` has the strongest generalization-aware fitness), `trial`, `params` (the tuned
   values), `fitness` (the objective score), `dna` (a compact encoding),
 - `training_metrics` and `testing_metrics` (full metric dicts each),
 - `objective_metric` — a convenient `"<train> / <test>"` summary on the chosen
   objective.
 
-**Don't just pick rank #1.** Rank is by *training* fitness; the right choice is
-the candidate whose **testing** metrics hold up best relative to its training
-metrics (smallest train→test degradation), among the strong performers.
+**Don't deploy rank #1 without a final holdout test.** The testing window affects
+fitness and therefore acts as validation data. Confirm the selected candidate on
+a later period that was not used by the optimization.
 
 ## Tool reference
 
@@ -70,7 +70,7 @@ Stages a draft you can then run.
 - `data_routes` — JSON string array (default `"[]"`)
 - `training_start_date`, `training_finish_date` — `YYYY-MM-DD`
 - `testing_start_date`, `testing_finish_date` — `YYYY-MM-DD`
-- `optimal_total` — int, target number of best candidates to surface (default 50)
+- `optimal_total` — int, target number of training trades for the bounded trade-confidence factor (default 50)
 - `objective_function` — str (default `"sharpe"`; see list above)
 - `trials` — int, per hyperparameter (default 200)
 - `best_candidates_count` — int (default 20)

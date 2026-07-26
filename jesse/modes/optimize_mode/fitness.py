@@ -1,10 +1,59 @@
 import sys
-from math import log10
+from math import sqrt
 import jesse.helpers as jh
 from jesse.research.backtest import _isolated_backtest as isolated_backtest
 from jesse.services import logger
 import numpy as np
 from jesse import exceptions
+
+
+MIN_FITNESS = 0.0001
+TRADE_COUNT_WEIGHT = 0.1
+OBJECTIVE_SPECS = {
+    'sharpe': ('sharpe_ratio', 0.0, 5.0),
+    'calmar': ('calmar_ratio', 0.0, 30.0),
+    'sortino': ('sortino_ratio', 0.0, 15.0),
+    'omega': ('omega_ratio', 1.0, 5.0),
+    'serenity': ('serenity_index', 0.0, 15.0),
+    'smart sharpe': ('smart_sharpe', 0.0, 5.0),
+    'smart sortino': ('smart_sortino', 0.0, 15.0),
+}
+
+
+def normalize_objective_value(value: float, neutral_value: float, target_value: float) -> float:
+    if not np.isfinite(value):
+        return 0.0
+
+    return float(np.clip(
+        (value - neutral_value) / (target_value - neutral_value),
+        0.0,
+        1.0,
+    ))
+
+
+def calculate_fitness_score(
+        training_ratio: float,
+        testing_ratio: float,
+        training_total: int,
+        optimal_total: int,
+        neutral_value: float,
+        target_value: float,
+) -> float:
+    training_quality = normalize_objective_value(training_ratio, neutral_value, target_value)
+    testing_quality = normalize_objective_value(testing_ratio, neutral_value, target_value)
+    if training_quality == 0 or testing_quality == 0:
+        return 0.0
+
+    retention = min(testing_quality / training_quality, 1.0)
+    robust_quality = min(training_quality, testing_quality)
+    trade_saturation = float(np.clip(
+        training_total / max(optimal_total, 1),
+        0.0,
+        1.0,
+    ))
+    trade_factor = 1 - TRADE_COUNT_WEIGHT + TRADE_COUNT_WEIGHT * trade_saturation
+
+    return robust_quality * sqrt(retention) * trade_factor
 
 
 def _formatted_inputs_for_isolated_backtest(user_config, routes):
@@ -42,70 +91,56 @@ def get_fitness(
             fast_mode=fast_mode
         )['metrics']
 
-        # Calculate fitness score
-        if training_metrics['total'] > 5:
-            total_effect_rate = log10(training_metrics['total']) / log10(optimal_total)
-            total_effect_rate = min(total_effect_rate, 1)
-            objective_function_config = jh.get_config('env.optimization.objective_function', 'sharpe')
-            
-            # Get the ratio based on objective function
-            if objective_function_config == 'sharpe':
-                ratio = training_metrics['sharpe_ratio']
-                ratio_normalized = jh.normalize(ratio, -.5, 5)
-            elif objective_function_config == 'calmar':
-                ratio = training_metrics['calmar_ratio']
-                ratio_normalized = jh.normalize(ratio, -.5, 30)
-            elif objective_function_config == 'sortino':
-                ratio = training_metrics['sortino_ratio']
-                ratio_normalized = jh.normalize(ratio, -.5, 15)
-            elif objective_function_config == 'omega':
-                ratio = training_metrics['omega_ratio']
-                ratio_normalized = jh.normalize(ratio, -.5, 5)
-            elif objective_function_config == 'serenity':
-                ratio = training_metrics['serenity_index']
-                ratio_normalized = jh.normalize(ratio, -.5, 15)
-            elif objective_function_config == 'smart sharpe':
-                ratio = training_metrics['smart_sharpe']
-                ratio_normalized = jh.normalize(ratio, -.5, 5)
-            elif objective_function_config == 'smart sortino':
-                ratio = training_metrics['smart_sortino']
-                ratio_normalized = jh.normalize(ratio, -.5, 15)
-            else:
-                raise ValueError(
-                    f'The entered ratio configuration `{objective_function_config}` for the optimization is unknown. '
-                    f'Choose between sharpe, calmar, sortino, serenity, smart sharpe, smart sortino and omega.'
-                )
+        objective_function_config = jh.get_config('env.optimization.objective_function', 'sharpe')
+        if objective_function_config not in OBJECTIVE_SPECS:
+            raise ValueError(
+                f'The entered ratio configuration `{objective_function_config}` for the optimization is unknown. '
+                f'Choose between sharpe, calmar, sortino, serenity, smart sharpe, smart sortino and omega.'
+            )
 
-            # If the ratio is negative then the configuration is not usable
-            if ratio < 0:
-                score = 0.0001
-                logger.log_optimize_mode(f"NEGATIVE RATIO: hp is not usable => {objective_function_config}: {ratio}, total: {training_metrics['total']}", session_id )
-                return score, training_metrics, {}
+        metric_key, neutral_value, target_value = OBJECTIVE_SPECS[objective_function_config]
+        training_ratio = training_metrics[metric_key]
+        training_quality = normalize_objective_value(training_ratio, neutral_value, target_value)
+        if training_quality == 0:
+            logger.log_optimize_mode(
+                f"Training {objective_function_config} has no positive edge: {training_ratio}",
+                session_id,
+            )
+            return MIN_FITNESS, training_metrics, {}
 
-            # Run backtest for testing period
-            testing_metrics = isolated_backtest(
-                inputs,
-                routes,
-                data_routes,
-                candles=testing_candles,
-                warmup_candles=testing_warmup_candles,
-                hyperparameters=hp,
-                fast_mode=fast_mode
-            )['metrics']
+        testing_metrics = isolated_backtest(
+            inputs,
+            routes,
+            data_routes,
+            candles=testing_candles,
+            warmup_candles=testing_warmup_candles,
+            hyperparameters=hp,
+            fast_mode=fast_mode
+        )['metrics']
+        testing_ratio = testing_metrics[metric_key]
 
-            # Calculate fitness score
-            score = total_effect_rate * ratio_normalized
-            if np.isnan(score):
-                logger.log_optimize_mode(f'Score is nan. hp configuration is invalid', session_id)
-                score = 0.0001
-            else:
-                logger.log_optimize_mode(f"hp config is usable => {objective_function_config}: {round(ratio, 2)}, total: {training_metrics['total']}, "
-                                       f"pnl%: {round(training_metrics['net_profit_percentage'], 2)}%, win-rate: {round(training_metrics['win_rate']*100, 2)}%", session_id)
+        score = calculate_fitness_score(
+            training_ratio,
+            testing_ratio,
+            training_metrics['total'],
+            optimal_total,
+            neutral_value,
+            target_value,
+        )
+        if not np.isfinite(score) or score <= 0:
+            score = MIN_FITNESS
+            logger.log_optimize_mode(
+                f"hp configuration has no robust edge => {objective_function_config}: "
+                f"{training_ratio} / {testing_ratio}",
+                session_id,
+            )
         else:
-            logger.log_optimize_mode('Less than 5 trades in the training data. hp configuration is invalid', session_id)
-            score = 0.0001
-            training_metrics = {}
-            testing_metrics = {}
+            logger.log_optimize_mode(
+                f"hp config is usable => {objective_function_config}: "
+                f"{round(training_ratio, 2)} / {round(testing_ratio, 2)}, "
+                f"fitness: {round(score, 4)}, total: {training_metrics['total']}",
+                session_id,
+            )
 
         return score, training_metrics, testing_metrics
 
@@ -122,4 +157,4 @@ def get_fitness(
             "message": str(e)
         }
         logger.log_optimize_mode(f"Trial evaluation failed: {traceback_details}", session_id)
-        return 0.0001, {}, {}
+        return MIN_FITNESS, {}, {}

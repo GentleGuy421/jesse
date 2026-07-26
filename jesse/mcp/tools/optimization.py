@@ -84,11 +84,12 @@ def register_optimization_tools(mcp):
             data_routes: JSON string array (default "[]").
             training_start_date / training_finish_date: YYYY-MM-DD — the in-sample
                 window the optimizer tunes on.
-            testing_start_date / testing_finish_date: YYYY-MM-DD — the out-of-sample
-                window used to report each candidate's generalization. Conventionally
+            testing_start_date / testing_finish_date: YYYY-MM-DD — the validation
+                window used in each candidate's generalization-aware fitness. Conventionally
                 testing_start_date == training_finish_date (contiguous), but they can
                 be any non-overlapping ranges.
-            optimal_total: Target number of best candidates to surface (default 50).
+            optimal_total: Target number of training trades used by the bounded
+                trade-confidence factor (default 50).
             objective_function: What to maximize. One of: "sharpe" (default),
                 "calmar", "sortino", "omega", "serenity", "smart sharpe",
                 "smart sortino".
@@ -191,8 +192,8 @@ def register_optimization_tools(mcp):
             }
 
         Polling: status == "running" → keep polling (every ~20-30s; optimization is
-        slow). status == "finished" → read best_candidates (rank #1 is best by the
-        objective). status == "stopped" → read `exception` (e.g. missing candles, or
+        slow). status == "finished" → read best_candidates (rank #1 has the strongest
+        generalization-aware fitness). status == "stopped" → read `exception` (e.g. missing candles, or
         the strategy has no hyperparameters).
 
         Interpreting results: compare each candidate's training_metrics vs

@@ -6,6 +6,11 @@ Optimization tunes a strategy's `hyperparameters()` using an objective
 periods and penalizes training-to-testing degradation, preventing a strong
 in-sample result from hiding weak generalization.
 
+Parameter suggestions use Optuna's adaptive TPE sampler. An initial exploratory
+set is followed by suggestions informed by completed fitness scores. Ray still
+evaluates several trials concurrently, so feedback affects each newly launched
+trial without serializing the backtests.
+
 It answers: "what parameter values work best for this strategy, and do they hold
 up on data they weren't tuned on?"
 

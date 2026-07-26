@@ -5,10 +5,10 @@ from datetime import timedelta
 from multiprocessing import cpu_count
 import optuna
 import ray
-import numpy as np
 import jesse.helpers as jh
 import jesse.services.logger as logger
 from jesse import exceptions
+from jesse.services.optuna_utils import ask_trial_params, fail_running_trials
 from jesse.services.redis import sync_publish
 from jesse.modes.optimize_mode.fitness import get_fitness
 from jesse.routes import router
@@ -145,10 +145,17 @@ class Optimizer:
         # Create or load the Optuna study for persistence
         self.study = optuna.create_study(
             direction='maximize',
+            sampler=optuna.samplers.TPESampler(),
             storage=self.storage_url,
             study_name=self.study_name,
             load_if_exists=True
         )
+        failed_trials = fail_running_trials(self.study)
+        if failed_trials:
+            logger.log_optimize_mode(
+                f"Marked {failed_trials} interrupted Optuna trials as failed before resuming",
+                self.session_id,
+            )
 
         # Initialize Ray if not already
         if not ray.is_initialized():
@@ -223,101 +230,10 @@ class Optimizer:
             self.completed_trials = 0
             self.trial_counter = 0
 
-    def _generate_trial_params(self):
-        """Generate random hyperparameters for a trial"""
-        hp = {}
-        for param in self.strategy_hp:
-            param_name = str(param['name'])
-            param_type = param['type']
-            # Convert to string whether input is type class or string
-            if isinstance(param_type, type):
-                param_type = param_type.__name__
-            else:
-                # Remove quotes if they exist
-                param_type = param_type.strip("'").strip('"')
+    def _ask_trial(self):
+        return ask_trial_params(self.study, self.strategy_hp)
 
-            if param_type == 'int':
-                if 'step' in param and param['step'] is not None:
-                    steps = (param['max'] - param['min']) // param['step'] + 1
-                    value = param['min'] + np.random.randint(0, steps) * param['step']
-                else:
-                    value = np.random.randint(param['min'], param['max'] + 1)
-                hp[param_name] = value
-            elif param_type == 'float':
-                if 'step' in param and param['step'] is not None:
-                    steps = int((param['max'] - param['min']) / param['step']) + 1
-                    value = param['min'] + np.random.randint(0, steps) * param['step']
-                else:
-                    value = np.random.uniform(param['min'], param['max'])
-                hp[param_name] = value
-            elif param_type == 'categorical':
-                options = param['options']
-                hp[param_name] = options[np.random.randint(0, len(options))]
-            else:
-                raise ValueError(f"Unsupported hyperparameter type: {param_type}")
-
-        return hp
-
-    def _create_optuna_trial(self, trial_number, params, score, training_metrics, testing_metrics):
-        """Create and store an Optuna trial for persistence"""
-        try:
-            # Create distributions for the parameters
-            distributions = {}
-            for param in self.strategy_hp:
-                param_name = str(param['name'])
-                param_type = param['type']
-                if isinstance(param_type, type):
-                    param_type = param_type.__name__
-                else:
-                    param_type = param_type.strip("'").strip('"')
-
-                if param_type == 'int':
-                    if 'step' in param and param['step'] is not None:
-                        distributions[param_name] = optuna.distributions.IntDistribution(
-                            low=param['min'],
-                            high=param['max'],
-                            step=param['step']
-                        )
-                    else:
-                        distributions[param_name] = optuna.distributions.IntDistribution(
-                            low=param['min'],
-                            high=param['max']
-                        )
-                elif param_type == 'float':
-                    if 'step' in param and param['step'] is not None:
-                        distributions[param_name] = optuna.distributions.FloatDistribution(
-                            low=param['min'],
-                            high=param['max'],
-                            step=param['step']
-                        )
-                    else:
-                        distributions[param_name] = optuna.distributions.FloatDistribution(
-                            low=param['min'],
-                            high=param['max']
-                        )
-                elif param_type == 'categorical':
-                    distributions[param_name] = optuna.distributions.CategoricalDistribution(param['options'])
-
-            # Create a new trial
-            trial = optuna.create_trial(
-                params=params,
-                distributions=distributions,
-                value=score,
-                user_attrs={
-                    'training_metrics': training_metrics,
-                    'testing_metrics': testing_metrics
-                }
-            )
-
-            # Add the trial to the study
-            self.study.add_trial(trial)
-            return True
-
-        except Exception as e:
-            logger.log_optimize_mode(f"Error creating Optuna trial: {e}", self.session_id )
-            return False
-
-    def _process_trial_result(self, result):
+    def _process_trial_result(self, result, trial):
         """Process the result of a completed trial"""
         trial_number = result['trial_number']
         score = result['score']
@@ -325,12 +241,13 @@ class Optimizer:
         training_metrics = result['training_metrics']
         testing_metrics = result['testing_metrics']
 
-        # Update progress
+        trial.set_user_attr('training_metrics', training_metrics)
+        trial.set_user_attr('testing_metrics', testing_metrics)
+        self.study.tell(trial, score)
+
+        # Update progress only after Optuna has persisted the completed trial.
         self.completed_trials += 1
         self.progressbar.update()
-
-        # Store trial in Optuna for persistence
-        self._create_optuna_trial(trial_number, params, score, training_metrics, testing_metrics)
 
         # Update the dashboard with general information about the progress
         general_info = {
@@ -469,6 +386,7 @@ class Optimizer:
             self._set_progressbar_index(self.completed_trials)
 
         # Track the best trial - handle empty study gracefully
+        active_refs = {}
         try:
             best_trial_value = self.study.best_value if self.study.trials else 0.0
             best_trial_params = self.study.best_params if self.study.trials else None
@@ -489,7 +407,6 @@ class Optimizer:
 
             max_workers = min(self.cpu_cores * 2, self.n_trials - self.completed_trials)
 
-            active_refs = {}
             while self.completed_trials < self.n_trials:
                 if self.completed_trials == 0:
                     update_optimization_session_trials(
@@ -499,7 +416,7 @@ class Optimizer:
                         self.n_trials
                     )
                 while len(active_refs) < max_workers and self.trial_counter < self.n_trials:
-                    hp = self._generate_trial_params()
+                    trial, hp = self._ask_trial()
 
                     ref = ray_evaluate_trial.options(num_cpus=1).remote(
                         shared_user_config,
@@ -513,12 +430,12 @@ class Optimizer:
                         shared_testing_candles,
                         self.optimal_total,
                         self.fast_mode,
-                        self.trial_counter,
+                        trial.number,
                         self.session_id
                     )
 
                     # Store the reference
-                    active_refs[ref] = self.trial_counter
+                    active_refs[ref] = trial
                     self.trial_counter += 1
 
                 # No more workers to launch, wait for results
@@ -530,17 +447,23 @@ class Optimizer:
 
                 # Process completed trials
                 for ref in done_refs:
-                    trial_number = active_refs.pop(ref)
+                    trial = active_refs.pop(ref)
+                    trial_number = trial.number
                     try:
                         result = ray.get(ref)
                         # Process the result
-                        self._process_trial_result(result)
+                        self._process_trial_result(result, trial)
 
                         # Update best trial if better
                         if result['score'] > best_trial_value:
                             best_trial_value = result['score']
                             best_trial_params = result['params']
                     except ray.exceptions.RayTaskError as e:
+                        self.study.tell(
+                            trial,
+                            state=optuna.trial.TrialState.FAIL,
+                            skip_if_finished=True,
+                        )
                         # Check if this is a RouteNotFound error converted to RuntimeError
                         if hasattr(e, 'cause') and isinstance(e.cause, RuntimeError) and 'RouteNotFound:' in str(e.cause):
                             raise e.cause
@@ -549,6 +472,11 @@ class Optimizer:
                             original_exception = e.cause
                             raise
                     except Exception as e:
+                        self.study.tell(
+                            trial,
+                            state=optuna.trial.TrialState.FAIL,
+                            skip_if_finished=True,
+                        )
                         jh.debug(f'Exception raised in the ray method for trial {trial_number}: {e}')
                         raise e
 
@@ -591,6 +519,12 @@ class Optimizer:
             add_session_exception(self.session_id, str(e), str(traceback.format_exc()))
             raise
         finally:
+            for trial in active_refs.values():
+                self.study.tell(
+                    trial,
+                    state=optuna.trial.TrialState.FAIL,
+                    skip_if_finished=True,
+                )
             # Shutdown Ray
             ray.shutdown()
 

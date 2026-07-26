@@ -3,7 +3,6 @@ import json
 from multiprocessing import cpu_count
 from typing import Dict, List, Optional, TypedDict
 
-import numpy as np
 import optuna
 import ray
 import ray.exceptions
@@ -13,6 +12,7 @@ import jesse.helpers as jh
 from jesse import exceptions
 from jesse.config import config as jesse_config, set_config
 from jesse.research.monte_carlo.common import DEFAULT_CPU_USAGE_RATIO, MIN_CPU_CORES
+from jesse.services.optuna_utils import ask_trial_params
 
 from jesse.routes import router
 
@@ -32,40 +32,6 @@ class OptimizeReturn(TypedDict):
     total_trials: int
     completed_trials: int
     objective_function: str
-
-
-def _generate_trial_params(strategy_hp: list) -> dict:
-    """Generate random hyperparameters for a trial, mirroring Optimizer._generate_trial_params."""
-    hp = {}
-    for param in strategy_hp:
-        param_name = str(param['name'])
-        param_type = param['type']
-        if isinstance(param_type, type):
-            param_type = param_type.__name__
-        else:
-            param_type = param_type.strip("'").strip('"')
-
-        if param_type == 'int':
-            if 'step' in param and param['step'] is not None:
-                steps = (param['max'] - param['min']) // param['step'] + 1
-                value = param['min'] + np.random.randint(0, steps) * param['step']
-            else:
-                value = np.random.randint(param['min'], param['max'] + 1)
-            hp[param_name] = value
-        elif param_type == 'float':
-            if 'step' in param and param['step'] is not None:
-                steps = int((param['max'] - param['min']) / param['step']) + 1
-                value = param['min'] + np.random.randint(0, steps) * param['step']
-            else:
-                value = np.random.uniform(param['min'], param['max'])
-            hp[param_name] = value
-        elif param_type == 'categorical':
-            options = param['options']
-            hp[param_name] = options[np.random.randint(0, len(options))]
-        else:
-            raise ValueError(f"Unsupported hyperparameter type: {param_type}")
-
-    return hp
 
 
 def optimize(
@@ -181,9 +147,11 @@ def optimize(
 
     # ----------------------------------------------- create in-memory study
     optuna.logging.set_verbosity(optuna.logging.WARNING)
-    # The study is created for completeness/future use; random sampling is done
-    # directly via _generate_trial_params, matching the existing Optimizer.
-    _study = optuna.create_study(direction='maximize', storage=None)  # noqa: F841
+    study = optuna.create_study(
+        direction='maximize',
+        sampler=optuna.samplers.TPESampler(),
+        storage=None,
+    )
 
     # ------------------------------------------------------------ init Ray
     ray_started_here = False
@@ -195,12 +163,11 @@ def optimize(
     trial_counter: int = 0
     completed_trials: int = 0
 
+    active_refs: dict = {}
     try:
         # Keep slightly more workers than cores to avoid CPU starvation, but
         # never more than the total number of remaining trials.
         max_workers = min(cpu_cores * 2, n_trials)
-        active_refs: dict = {}
-
         bar = tqdm(total=n_trials, disable=not progress_bar, desc='Optimizing', unit='trial')
 
         # Deferred import to avoid circular dependency:
@@ -220,7 +187,7 @@ def optimize(
 
         while completed_trials < n_trials:
             while len(active_refs) < max_workers and trial_counter < n_trials:
-                hp = _generate_trial_params(strategy_hp)
+                trial, hp = ask_trial_params(study, strategy_hp)
 
                 ref = ray_evaluate_trial.options(num_cpus=1).remote(
                     shared_user_config,
@@ -234,10 +201,10 @@ def optimize(
                     shared_testing_candles,
                     optimal_total,
                     fast_mode,
-                    trial_counter,
+                    trial.number,
                     'research',
                 )
-                active_refs[ref] = trial_counter
+                active_refs[ref] = trial
                 trial_counter += 1
 
             if not active_refs:
@@ -247,16 +214,20 @@ def optimize(
             done_refs, _ = ray.wait(list(active_refs.keys()), num_returns=1, timeout=0.5)
 
             for ref in done_refs:
-                t_num = active_refs.pop(ref)
+                trial = active_refs.pop(ref)
+                t_num = trial.number
                 try:
                     result = ray.get(ref)
-                    completed_trials += 1
-                    bar.update(1)
-
                     score = result['score']
                     params = result['params']
                     t_training_metrics = result['training_metrics']
                     t_testing_metrics = result['testing_metrics']
+                    trial.set_user_attr('training_metrics', t_training_metrics)
+                    trial.set_user_attr('testing_metrics', t_testing_metrics)
+                    study.tell(trial, score)
+
+                    completed_trials += 1
+                    bar.update(1)
 
                     if score > 0.0001:
                         params_str = json.dumps(params, sort_keys=True)
@@ -286,18 +257,34 @@ def optimize(
                             best_trials = best_trials[:best_candidates_count]
 
                 except ray.exceptions.RayTaskError as e:
+                    study.tell(
+                        trial,
+                        state=optuna.trial.TrialState.FAIL,
+                        skip_if_finished=True,
+                    )
                     # Re-raise RouteNotFound as the underlying RuntimeError
                     if hasattr(e, 'cause') and isinstance(e.cause, RuntimeError) and 'RouteNotFound:' in str(e.cause):
                         raise e.cause
                     jh.debug(f'Ray task error for trial {t_num}: {e}')
                     raise
                 except Exception as e:
+                    study.tell(
+                        trial,
+                        state=optuna.trial.TrialState.FAIL,
+                        skip_if_finished=True,
+                    )
                     jh.debug(f'Exception in ray method for trial {t_num}: {e}')
                     raise
 
         bar.close()
 
     finally:
+        for trial in active_refs.values():
+            study.tell(
+                trial,
+                state=optuna.trial.TrialState.FAIL,
+                skip_if_finished=True,
+            )
         if ray_started_here and ray.is_initialized():
             ray.shutdown()
 

@@ -53,6 +53,9 @@ config = {
             'trials': 200,
             # number of best candidates to keep and display
             'best_candidates_count': 20,
+            # independent validation-usability ranking
+            'usability_candidates_count': 30,
+            'usability_consistency_limit': 1.75,
         },
 
         # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # # #
@@ -128,6 +131,10 @@ def set_config(conf: dict) -> None:
         # best candidates count
         if 'best_candidates_count' in conf:
             config['env']['optimization']['best_candidates_count'] = int(conf['best_candidates_count'])
+        if 'usability_candidates_count' in conf:
+            config['env']['optimization']['usability_candidates_count'] = int(conf['usability_candidates_count'])
+        if 'usability_consistency_limit' in conf:
+            config['env']['optimization']['usability_consistency_limit'] = float(conf['usability_consistency_limit'])
 
     # backtest and live
     if jh.is_backtesting() or jh.is_live():

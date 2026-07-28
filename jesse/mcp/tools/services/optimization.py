@@ -9,9 +9,9 @@ Optimization differs from Monte Carlo in a few important ways:
   - It uses a TRAIN/TEST split (four dates) instead of a single window, so the
     optimizer tunes on the training window and reports out-of-sample metrics on
     the testing window.
-  - objective_function, trials, and best_candidates_count are NOT top-level
-    request fields — the optimize mode's set_config() reads them off the `config`
-    dict, so they are folded into the config we send.
+  - Objective and ranking settings are NOT top-level request fields — the
+    optimize mode's set_config() reads them off the `config` dict, so they are
+    folded into the config we send.
   - The strategy MUST declare hyperparameters() (a non-empty list) or there is
     nothing to optimize.
   - `trials` is PER hyperparameter: total trials = n_hyperparameters * trials.
@@ -54,17 +54,20 @@ def _default_optimize_config(
     objective_function: str = 'sharpe',
     trials: int = 200,
     best_candidates_count: int = 20,
+    usability_candidates_count: int = 30,
+    usability_consistency_limit: float = 1.75,
     warm_up_candles: int = 210,
 ) -> dict:
     """
     Build the config payload the optimize runner expects.
 
     The optimize mode's set_config() reads `objective_function`, `warm_up_candles`,
-    `trials`, and `best_candidates_count` off this dict (warm_up_candles and trials
-    are read unconditionally, so they must always be present). The Optimizer also
-    reads `config['exchange']['type'|'futures_leverage'|'futures_leverage_mode']`
-    unconditionally, so those exchange keys must always be present too (even for a
-    spot exchange) to avoid a KeyError inside the spawned worker.
+    `trials`, fitness-ranking, and usability-ranking settings off this dict
+    (warm_up_candles and trials are read unconditionally, so they must always be
+    present). The Optimizer also reads
+    `config['exchange']['type'|'futures_leverage'|'futures_leverage_mode']`
+    unconditionally, so those exchange keys must always be present too (even for
+    a spot exchange) to avoid a KeyError inside the spawned worker.
     """
     name = (exchange_name or '').lower()
     is_spot = 'spot' in name
@@ -81,6 +84,8 @@ def _default_optimize_config(
         'trials': int(trials),
         'objective_function': objective_function or 'sharpe',
         'best_candidates_count': int(best_candidates_count),
+        'usability_candidates_count': int(usability_candidates_count),
+        'usability_consistency_limit': float(usability_consistency_limit),
         'exchange': exchange,
     }
 
@@ -203,6 +208,8 @@ def create_optimization_draft_service(
     objective_function: str = "sharpe",
     trials: int = 200,
     best_candidates_count: int = 20,
+    usability_candidates_count: int = 30,
+    usability_consistency_limit: float = 1.75,
     warm_up_candles: int = 210,
     fast_mode: bool = True,
     cpu_cores: Optional[int] = None,
@@ -237,6 +244,10 @@ def create_optimization_draft_service(
             return {'status': 'error',
                     'message': f'Unsupported objective_function "{objective_function}". '
                                'Use one of: sharpe, calmar, sortino, omega, serenity, smart sharpe, smart sortino.'}
+        if int(usability_candidates_count) < 1:
+            return {'status': 'error', 'message': 'usability_candidates_count must be at least 1.'}
+        if float(usability_consistency_limit) < 1:
+            return {'status': 'error', 'message': 'usability_consistency_limit must be at least 1.'}
 
         # The form stores both the run parameters and the optimization knobs
         # (objective_function/trials/best_candidates_count/warm_up_candles) so the
@@ -256,6 +267,8 @@ def create_optimization_draft_service(
             'objective_function': objective_function or 'sharpe',
             'trials': int(trials),
             'best_candidates_count': int(best_candidates_count),
+            'usability_candidates_count': int(usability_candidates_count),
+            'usability_consistency_limit': float(usability_consistency_limit),
             'warm_up_candles': int(warm_up_candles),
         }
 
@@ -274,6 +287,7 @@ def create_optimization_draft_service(
                 'progressbar': {'current': 0, 'estimated_remaining_seconds': 0},
                 'routes_info': [],
                 'best_candidates': [],
+                'best_usable_candidates': [],
                 'metrics': [],
                 'generalInfo': [],
                 'selectedObjectiveMetric': '',
@@ -532,6 +546,8 @@ def _build_run_payload(session_id: str, form: dict, state: dict) -> dict:
         objective_function=form.get('objective_function', 'sharpe'),
         trials=form.get('trials', 200),
         best_candidates_count=form.get('best_candidates_count', 20),
+        usability_candidates_count=form.get('usability_candidates_count', 30),
+        usability_consistency_limit=form.get('usability_consistency_limit', 1.75),
         warm_up_candles=form.get('warm_up_candles', 210),
     )
     return {

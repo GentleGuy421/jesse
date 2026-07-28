@@ -28,6 +28,9 @@ class OptimizationSession(peewee.Model):
     
     # Best trials data in JSON format
     best_trials = peewee.TextField(null=True)
+
+    # Best trials ranked by validation usability, independently from fitness
+    best_usable_trials = peewee.TextField(null=True)
     
     # Objective curve data in JSON format (later removed)
     objective_curve = peewee.TextField(null=True)
@@ -83,6 +86,19 @@ class OptimizationSession(peewee.Model):
         Sets the best trials from a Python list
         """
         self.best_trials = json.dumps(trials_list)
+
+    @property
+    def best_usable_trials_json(self):
+        """
+        Returns the independently ranked usability trials as a Python list.
+        """
+        if not self.best_usable_trials:
+            return []
+        return json.loads(self.best_usable_trials)
+
+    @best_usable_trials_json.setter
+    def best_usable_trials_json(self, trials_list):
+        self.best_usable_trials = json.dumps(trials_list)
     
     @property
     def state_json(self):
@@ -147,6 +163,13 @@ class OptimizationSession(peewee.Model):
         # (assuming trials are sorted by score)
         return trials[0].get('fitness', None)
 
+    @property
+    def best_usability_score(self):
+        trials = self.best_usable_trials_json
+        if not trials:
+            return None
+        return trials[0].get('usability')
+
 
 # if database is open, create the table
 if database.is_open():
@@ -169,6 +192,7 @@ def reset_optimization_session(id: str):
         status='running',
         completed_trials=0,
         best_trials=None,
+        best_usable_trials=None,
         exception=None,
         traceback=None,
         updated_at=jh.now_to_timestamp(True)
@@ -219,7 +243,8 @@ def update_optimization_session_trials(
     id: str, 
     completed_trials: int, 
     best_trials: list = None,
-    total_trials: int = None
+    total_trials: int = None,
+    best_usable_trials: list = None,
 ) -> None:
     d = {
         'completed_trials': completed_trials,
@@ -229,6 +254,8 @@ def update_optimization_session_trials(
 
     if best_trials is not None:
         d['best_trials'] = json.dumps(best_trials)
+    if best_usable_trials is not None:
+        d['best_usable_trials'] = json.dumps(best_usable_trials)
 
     OptimizationSession.update(**d).where(OptimizationSession.id == id).execute()
     
@@ -239,10 +266,12 @@ def get_optimization_session(id: str) -> dict:
         'id': session.id,
         'status': session.status,
         'best_trials': session.best_trials_json,
+        'best_usable_trials': session.best_usable_trials_json,
         'completed_trials': session.completed_trials,
         'created_at': session.created_at,
         'updated_at': session.updated_at,
         'best_score': session.best_score,
+        'best_usability_score': session.best_usability_score,
         'state': session.state_json
     }
 

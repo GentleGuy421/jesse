@@ -14,6 +14,13 @@ from jesse.modes.optimize_mode.fitness import get_fitness
 from jesse.routes import router
 from jesse.services.progressbar import Progressbar
 from jesse.services.redis import is_process_active
+from jesse.services.optimization_usability import (
+    DEFAULT_CONSISTENCY_LIMIT,
+    DEFAULT_USABILITY_CANDIDATES_COUNT,
+    add_ranked_candidate,
+    calculate_usability,
+    objective_metric_key,
+)
 from jesse.models.OptimizationSession import update_optimization_session_status, update_optimization_session_trials, get_optimization_session, get_optimization_session_by_id
 import traceback
 
@@ -137,6 +144,7 @@ class Optimizer:
 
         # Initialize best trials tracking
         self.best_trials = []
+        self.best_usable_trials = []
 
         # Trial counter and completed trials
         self.trial_counter = 0
@@ -199,9 +207,17 @@ class Optimizer:
             # Update completed trials count
             self.completed_trials = completed_trials
             logger.log_optimize_mode(f"Loaded {self.completed_trials} completed trials from previous session", self.session_id )
-            self.best_trials = replace_inf_with_null(json.loads(session_data.best_trials))
+            self.best_trials = replace_inf_with_null(json.loads(session_data.best_trials)) if session_data.best_trials else []
+            self.best_usable_trials = (
+                replace_inf_with_null(json.loads(session_data.best_usable_trials))
+                if session_data.best_usable_trials
+                else []
+            )
+            if not self.best_usable_trials:
+                self.best_usable_trials = self._rebuild_usable_trials()
             # Update best candidates display
             self._update_best_candidates()
+            self._update_best_usable_candidates()
 
             # Update progress bar efficiently
             self._set_progressbar_index(self.completed_trials)
@@ -214,7 +230,8 @@ class Optimizer:
                 self.session_id,
                 self.completed_trials,
                 self.best_trials,
-                self.n_trials
+                self.n_trials,
+                self.best_usable_trials,
             )
 
         except Exception as e:
@@ -222,6 +239,58 @@ class Optimizer:
             # Reset counters in case of failure
             self.completed_trials = 0
             self.trial_counter = 0
+
+    def _rebuild_usable_trials(self):
+        """Backfill the usability ranking when resuming a pre-feature session."""
+        objective = jh.get_config('env.optimization.objective_function', 'sharpe').lower()
+        consistency_limit = float(jh.get_config(
+            'env.optimization.usability_consistency_limit',
+            DEFAULT_CONSISTENCY_LIMIT,
+        ))
+        candidate_limit = int(jh.get_config(
+            'env.optimization.usability_candidates_count',
+            DEFAULT_USABILITY_CANDIDATES_COUNT,
+        ))
+        candidates = []
+
+        for trial in self.study.trials:
+            if trial.state != optuna.trial.TrialState.COMPLETE:
+                continue
+
+            training_metrics = trial.user_attrs.get('training_metrics', {})
+            testing_metrics = trial.user_attrs.get('testing_metrics', {})
+            usability = calculate_usability(
+                training_metrics,
+                testing_metrics,
+                objective,
+                consistency_limit=consistency_limit,
+            )
+            if not usability['eligible']:
+                continue
+
+            params_str = json.dumps(trial.params, sort_keys=True)
+            candidate = {
+                'trial': trial.user_attrs.get('trial_number', trial.number),
+                'params': trial.params,
+                'fitness': round(trial.value or 0.0, 4),
+                'value': trial.value or 0.0,
+                'usability': round(usability['score'], 4),
+                'usability_value': usability['score'],
+                'retention': round(usability['retention'], 4),
+                'consistency_ratio': round(usability['consistency_ratio'], 4),
+                'objective': objective,
+                'dna': base64.b64encode(params_str.encode()).decode(),
+                'training_metrics': training_metrics,
+                'testing_metrics': testing_metrics,
+            }
+            candidates = add_ranked_candidate(
+                candidates,
+                candidate,
+                'usability_value',
+                candidate_limit,
+            )
+
+        return candidates
 
     def _generate_trial_params(self):
         """Generate random hyperparameters for a trial"""
@@ -258,7 +327,15 @@ class Optimizer:
 
         return hp
 
-    def _create_optuna_trial(self, trial_number, params, score, training_metrics, testing_metrics):
+    def _create_optuna_trial(
+        self,
+        trial_number,
+        params,
+        score,
+        training_metrics,
+        testing_metrics,
+        usability,
+    ):
         """Create and store an Optuna trial for persistence"""
         try:
             # Create distributions for the parameters
@@ -304,8 +381,10 @@ class Optimizer:
                 distributions=distributions,
                 value=score,
                 user_attrs={
+                    'trial_number': trial_number,
                     'training_metrics': training_metrics,
-                    'testing_metrics': testing_metrics
+                    'testing_metrics': testing_metrics,
+                    'usability': usability,
                 }
             )
 
@@ -324,13 +403,31 @@ class Optimizer:
         params = result['params']
         training_metrics = result['training_metrics']
         testing_metrics = result['testing_metrics']
+        objective = jh.get_config('env.optimization.objective_function', 'sharpe').lower()
+        consistency_limit = jh.get_config(
+            'env.optimization.usability_consistency_limit',
+            DEFAULT_CONSISTENCY_LIMIT,
+        )
+        usability = calculate_usability(
+            training_metrics,
+            testing_metrics,
+            objective,
+            consistency_limit=float(consistency_limit),
+        )
 
         # Update progress
         self.completed_trials += 1
         self.progressbar.update()
 
         # Store trial in Optuna for persistence
-        self._create_optuna_trial(trial_number, params, score, training_metrics, testing_metrics)
+        self._create_optuna_trial(
+            trial_number,
+            params,
+            score,
+            training_metrics,
+            testing_metrics,
+            usability,
+        )
 
         # Update the dashboard with general information about the progress
         general_info = {
@@ -350,79 +447,84 @@ class Optimizer:
             'estimated_remaining_seconds': self.progressbar.estimated_remaining_seconds
         })
 
-        # Add to best trials if the score is valid
+        params_str = json.dumps(params, sort_keys=True)
+        dna = base64.b64encode(params_str.encode()).decode()
+        current_trial_info = {
+            'trial': trial_number,
+            'params': params,
+            'fitness': round(score, 4),
+            'value': score,
+            'usability': round(usability['score'], 4),
+            'usability_value': usability['score'],
+            'retention': round(usability['retention'], 4),
+            'consistency_ratio': (
+                round(usability['consistency_ratio'], 4)
+                if usability['consistency_ratio'] is not None
+                else None
+            ),
+            'objective': objective,
+            'dna': dna,
+            'training_metrics': training_metrics,
+            'testing_metrics': testing_metrics,
+        }
+
         if score > 0.0001:
-            # Convert parameters to DNA (base64)
-            params_str = json.dumps(params, sort_keys=True)
-            dna = base64.b64encode(params_str.encode()).decode()
-
-            # Create trial info dict
-            current_trial_info = {
-                'trial': trial_number,
-                'params': params,
-                'fitness': round(score, 4),
-                'value': score,  # Used for sorting, not sent to frontend
-                'dna': dna,
-                'training_metrics': training_metrics,
-                'testing_metrics': testing_metrics
-            }
-
-            # Debug log trial metrics
-            if jh.is_debugging():
-                jh.debug(f"Trial {trial_number} processed - fitness: {score}")
-                jh.debug(f"Trial {trial_number} has training metrics: {bool(training_metrics)}")
-                jh.debug(f"Trial {trial_number} has testing metrics: {bool(testing_metrics)}")
-
-            # Get best candidates count from config
             best_candidates_count = jh.get_config('env.optimization.best_candidates_count', 20)
-
-            # Insert into best_trials maintaining sorted order
-            insert_idx = 0
-            for idx, t in enumerate(self.best_trials):
-                if score > t['value']:
-                    insert_idx = idx
-                    break
-                else:
-                    insert_idx = idx + 1
-
-            if insert_idx < best_candidates_count or len(self.best_trials) < best_candidates_count:
-                self.best_trials.insert(insert_idx, current_trial_info)
-                # Keep only top candidates as configured
-                self.best_trials = self.best_trials[:best_candidates_count]
-
-            # Update best candidates table
+            self.best_trials = add_ranked_candidate(
+                self.best_trials,
+                current_trial_info,
+                'value',
+                best_candidates_count,
+            )
             self._update_best_candidates()
 
-            # Update the database with the latest trials data
-            # We do this every 5 trials to avoid too many database writes
-            if self.completed_trials % 5 == 0:
+        if usability['eligible']:
+            self.best_usable_trials = add_ranked_candidate(
+                self.best_usable_trials,
+                current_trial_info,
+                'usability_value',
+                jh.get_config(
+                    'env.optimization.usability_candidates_count',
+                    DEFAULT_USABILITY_CANDIDATES_COUNT,
+                ),
+            )
+            self._update_best_usable_candidates()
 
-                update_optimization_session_trials(
-                    self.session_id,
-                    self.completed_trials,
-                    self.best_trials,
-                    self.n_trials
-                )
+        if jh.is_debugging():
+            jh.debug(
+                f"Trial {trial_number} processed - fitness: {score}, "
+                f"usability: {usability['score']}, eligible: {usability['eligible']}"
+            )
+
+        # Persist both independent rankings every five completed trials.
+        if self.completed_trials % 5 == 0:
+            update_optimization_session_trials(
+                self.session_id,
+                self.completed_trials,
+                self.best_trials,
+                self.n_trials,
+                self.best_usable_trials,
+            )
 
     def _update_best_candidates(self):
         """Update the best candidates table in the dashboard"""
-        # Get the objective function configuration
-        objective_function_config = jh.get_config('env.optimization.objective_function', 'sharpe').lower()
-        mapping = {
-            'sharpe': 'sharpe_ratio',
-            'calmar': 'calmar_ratio',
-            'sortino': 'sortino_ratio',
-            'omega': 'omega_ratio',
-            'serenity': 'serenity_index',
-            'smart sharpe': 'smart_sharpe',
-            'smart sortino': 'smart_sortino'
-        }
-        metric_key = mapping.get(objective_function_config, objective_function_config)
+        sync_publish('best_candidates', self._format_candidates(self.best_trials))
 
-        best_candidates = []
-        for idx, t in enumerate(self.best_trials):
-            train_value = t.get('training_metrics', {}).get(metric_key, None)
-            test_value = t.get('testing_metrics', {}).get(metric_key, None)
+    def _update_best_usable_candidates(self):
+        """Update the independent usability candidates table in the dashboard."""
+        sync_publish(
+            'best_usable_candidates',
+            self._format_candidates(self.best_usable_trials),
+        )
+
+    def _format_candidates(self, trials):
+        default_objective = jh.get_config('env.optimization.objective_function', 'sharpe').lower()
+        candidates = []
+        for idx, trial in enumerate(trials):
+            objective = trial.get('objective', default_objective)
+            metric_key = objective_metric_key(objective)
+            train_value = trial.get('training_metrics', {}).get(metric_key)
+            test_value = trial.get('testing_metrics', {}).get(metric_key)
             if isinstance(train_value, (int, float)):
                 train_value = round(train_value, 2)
             if isinstance(test_value, (int, float)):
@@ -432,23 +534,21 @@ class Optimizer:
             if test_value is None:
                 test_value = "N/A"
 
-            candidate_objective_metric = f"{train_value} / {test_value}"
-
-            best_candidates.append({
+            candidates.append({
                 'rank': f"#{idx + 1}",
-                'trial': f"Trial {t['trial']}",
-                'params': t['params'],
-                'fitness': t['fitness'],
-                'dna': t['dna'],
-                'training_metrics': t.get('training_metrics', {}),
-                'testing_metrics': t.get('testing_metrics', {}),
-                'objective_metric': candidate_objective_metric
+                'trial': f"Trial {trial['trial']}",
+                'params': trial['params'],
+                'fitness': trial['fitness'],
+                'usability': trial.get('usability', 0),
+                'retention': trial.get('retention', 0),
+                'consistency_ratio': trial.get('consistency_ratio'),
+                'dna': trial['dna'],
+                'training_metrics': trial.get('training_metrics', {}),
+                'testing_metrics': trial.get('testing_metrics', {}),
+                'objective_metric': f"{train_value} / {test_value}",
             })
 
-        # Send top candidates to the dashboard
-        sync_publish('best_candidates', best_candidates)
-
-
+        return candidates
 
     def _set_progressbar_index(self, index):
         """Manually set the progressbar index for resuming sessions efficiently"""
@@ -496,7 +596,8 @@ class Optimizer:
                         self.session_id,
                         0,
                         [],
-                        self.n_trials
+                        self.n_trials,
+                        [],
                     )
                 while len(active_refs) < max_workers and self.trial_counter < self.n_trials:
                     hp = self._generate_trial_params()
@@ -565,7 +666,8 @@ class Optimizer:
                 self.session_id,
                 self.completed_trials,
                 self.best_trials,
-                self.n_trials
+                self.n_trials,
+                self.best_usable_trials,
             )
 
             # Update session status to 'finished'

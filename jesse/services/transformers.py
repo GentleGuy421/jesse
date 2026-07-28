@@ -10,6 +10,7 @@ from jesse.models.Order import Order
 from jesse.enums import live_session_statuses
 from jesse.repositories import order_repository, live_session_repository
 from jesse.services.multiprocessing import process_manager
+from jesse.services.optimization_usability import OBJECTIVE_SPECS
 import json
 import os
 import jesse.helpers as jh
@@ -87,6 +88,7 @@ def get_optimization_session(session: OptimizationSession) -> dict:
         'created_at': session.created_at,
         'updated_at': session.updated_at,
         'best_score': session.best_score,
+        'best_usability_score': session.best_usability_score,
         'state': json.loads(session.state) if session.state else None,
         'title': session.title,
         'description': session.description,
@@ -96,18 +98,6 @@ def get_optimization_session(session: OptimizationSession) -> dict:
 
 def get_optimization_session_for_load_more(session: OptimizationSession) -> dict:
     objective_function_config = jh.get_config('env.optimization.objective_function', 'sharpe').lower()
-    mapping = {
-        'sharpe': 'sharpe_ratio',
-        'calmar': 'calmar_ratio',
-        'sortino': 'sortino_ratio',
-        'omega': 'omega_ratio',
-        'serenity': 'serenity_index',
-        'smart sharpe': 'smart_sharpe',
-        'smart sortino': 'smart_sortino'
-    }
-    metric_key = mapping.get(objective_function_config, objective_function_config)
-
-    best_candidates = []
 
     def replace_inf_with_null(obj):
         if isinstance(obj, dict):
@@ -118,38 +108,48 @@ def get_optimization_session_for_load_more(session: OptimizationSession) -> dict
             return None
         return obj
 
+    def format_candidates(trials):
+        candidates = []
+        for idx, trial in enumerate(trials):
+            objective = trial.get('objective', objective_function_config).lower()
+            metric_key = OBJECTIVE_SPECS.get(
+                objective,
+                (objective, 0.0, 1.0),
+            )[0]
+            training_metrics = trial.get('training_metrics', {})
+            testing_metrics = trial.get('testing_metrics', {})
+            train_value = training_metrics.get(metric_key)
+            test_value = testing_metrics.get(metric_key)
+
+            display_train = round(train_value, 2) if isinstance(train_value, (int, float)) else "N/A"
+            display_test = round(test_value, 2) if isinstance(test_value, (int, float)) else "N/A"
+
+            candidate = {
+                'rank': f"#{idx + 1}",
+                'trial': f"Trial {trial['trial']}",
+                'params': trial['params'],
+                'fitness': trial['fitness'],
+                'dna': trial['dna'],
+                'training_metrics': training_metrics,
+                'testing_metrics': testing_metrics,
+                'objective_metric': f"{display_train} / {display_test}",
+            }
+            for key in ('usability', 'retention', 'consistency_ratio'):
+                if key in trial:
+                    candidate[key] = trial[key]
+            candidates.append(candidate)
+
+        candidates = json.dumps(candidates).replace('NaN', 'null')
+        return json.loads(candidates)
+
     best_trials_list = replace_inf_with_null(json.loads(session.best_trials)) if session.best_trials else []
-
-    for idx, t in enumerate(best_trials_list):
-        training_metrics = t.get('training_metrics', {})
-        testing_metrics = t.get('testing_metrics', {})
-
-        train_value = training_metrics.get(metric_key, None)
-        test_value = testing_metrics.get(metric_key, None)
-        if isinstance(train_value, (int, float)):
-            train_value = round(train_value, 2)
-        if isinstance(test_value, (int, float)):
-            test_value = round(test_value, 2)
-        if train_value is None:
-            train_value = "N/A"
-        if test_value is None:
-            test_value = "N/A"
-
-        candidate_objective_metric = f"{train_value} / {test_value}"
-
-        best_candidates.append({
-            'rank': f"#{idx + 1}",
-            'trial': f"Trial {t['trial']}",
-            'params': t['params'],
-            'fitness': t['fitness'],
-            'dna': t['dna'],
-            'training_metrics': training_metrics,  # Use the already fetched metrics
-            'testing_metrics': testing_metrics,   # Use the already fetched metrics
-            'objective_metric': candidate_objective_metric
-        })
-
-    best_candidates = json.dumps(best_candidates).replace('NaN', 'null')
-    best_candidates = json.loads(best_candidates)
+    best_usable_trials_list = (
+        replace_inf_with_null(json.loads(session.best_usable_trials))
+        if session.best_usable_trials
+        else []
+    )
+    best_candidates = format_candidates(best_trials_list)
+    best_usable_candidates = format_candidates(best_usable_trials_list)
 
     objective_curve = None
     if session.objective_curve:
@@ -165,7 +165,9 @@ def get_optimization_session_for_load_more(session: OptimizationSession) -> dict
         'created_at': session.created_at,
         'updated_at': session.updated_at,
         'best_score': session.best_score,
+        'best_usability_score': session.best_usability_score,
         'best_candidates': best_candidates,
+        'best_usable_candidates': best_usable_candidates,
         'objective_curve': objective_curve,
         'state': session.state_json,
         'exception': session.exception,

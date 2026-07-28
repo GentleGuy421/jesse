@@ -13,6 +13,12 @@ import jesse.helpers as jh
 from jesse import exceptions
 from jesse.config import config as jesse_config, set_config
 from jesse.research.monte_carlo.common import DEFAULT_CPU_USAGE_RATIO, MIN_CPU_CORES
+from jesse.services.optimization_usability import (
+    DEFAULT_CONSISTENCY_LIMIT,
+    DEFAULT_USABILITY_CANDIDATES_COUNT,
+    add_ranked_candidate,
+    calculate_usability,
+)
 
 from jesse.routes import router
 
@@ -22,6 +28,9 @@ class TrialResult(TypedDict):
     trial: int
     params: dict
     fitness: float
+    usability: float
+    retention: float
+    consistency_ratio: Optional[float]
     dna: str
     training_metrics: dict
     testing_metrics: dict
@@ -29,6 +38,7 @@ class TrialResult(TypedDict):
 
 class OptimizeReturn(TypedDict):
     best_trials: List[TrialResult]
+    best_usable_trials: List[TrialResult]
     total_trials: int
     completed_trials: int
     objective_function: str
@@ -82,6 +92,8 @@ def optimize(
     trials: int = 200,
     objective_function: str = 'sharpe',
     best_candidates_count: int = 20,
+    usability_candidates_count: int = DEFAULT_USABILITY_CANDIDATES_COUNT,
+    usability_consistency_limit: float = DEFAULT_CONSISTENCY_LIMIT,
     progress_bar: bool = True,
 ) -> OptimizeReturn:
     """
@@ -122,6 +134,10 @@ def optimize(
     :param cpu_cores: Number of Ray workers to use. Defaults to 80% of available cores.
     :param objective_function: One of 'sharpe', 'calmar', 'sortino', 'omega'.
     :param best_candidates_count: How many top candidates to keep in the result.
+    :param usability_candidates_count: How many independently ranked validation
+        candidates to keep. Defaults to 30.
+    :param usability_consistency_limit: Maximum normalized training/testing
+        edge ratio for the usability ranking. Defaults to 1.75.
     :param progress_bar: Show a tqdm progress bar.
     :return: An :class:`OptimizeReturn` typed dict.
     """
@@ -146,6 +162,8 @@ def optimize(
         # 'trials' is a required key in optimize mode; we override n_trials ourselves.
         'trials': 200,
         'best_candidates_count': best_candidates_count,
+        'usability_candidates_count': usability_candidates_count,
+        'usability_consistency_limit': usability_consistency_limit,
     })
 
     # Inject the exchange name into routes (mirrors optimize_mode/__init__.py pattern).
@@ -192,6 +210,7 @@ def optimize(
         ray_started_here = True
 
     best_trials: list = []
+    best_usable_trials: list = []
     trial_counter: int = 0
     completed_trials: int = 0
 
@@ -257,8 +276,14 @@ def optimize(
                     params = result['params']
                     t_training_metrics = result['training_metrics']
                     t_testing_metrics = result['testing_metrics']
+                    usability = calculate_usability(
+                        t_training_metrics,
+                        t_testing_metrics,
+                        objective_function,
+                        consistency_limit=usability_consistency_limit,
+                    )
 
-                    if score > 0.0001:
+                    if score > 0.0001 or usability['eligible']:
                         params_str = json.dumps(params, sort_keys=True)
                         dna = base64.b64encode(params_str.encode()).decode()
 
@@ -267,23 +292,34 @@ def optimize(
                             'params': params,
                             'fitness': round(score, 4),
                             'value': score,  # kept for sort; not exposed in return type
+                            'usability': round(usability['score'], 4),
+                            'usability_value': usability['score'],
+                            'retention': round(usability['retention'], 4),
+                            'consistency_ratio': (
+                                round(usability['consistency_ratio'], 4)
+                                if usability['consistency_ratio'] is not None
+                                else None
+                            ),
+                            'objective': objective_function,
                             'dna': dna,
                             'training_metrics': t_training_metrics,
                             'testing_metrics': t_testing_metrics,
                         }
 
-                        # Insert maintaining descending score order
-                        insert_idx = 0
-                        for idx, t in enumerate(best_trials):
-                            if score > t['value']:
-                                insert_idx = idx
-                                break
-                            else:
-                                insert_idx = idx + 1
-
-                        if insert_idx < best_candidates_count or len(best_trials) < best_candidates_count:
-                            best_trials.insert(insert_idx, trial_info)
-                            best_trials = best_trials[:best_candidates_count]
+                        if score > 0.0001:
+                            best_trials = add_ranked_candidate(
+                                best_trials,
+                                trial_info,
+                                'value',
+                                best_candidates_count,
+                            )
+                        if usability['eligible']:
+                            best_usable_trials = add_ranked_candidate(
+                                best_usable_trials,
+                                trial_info,
+                                'usability_value',
+                                usability_candidates_count,
+                            )
 
                 except ray.exceptions.RayTaskError as e:
                     # Re-raise RouteNotFound as the underlying RuntimeError
@@ -302,20 +338,26 @@ def optimize(
             ray.shutdown()
 
     # --------------------------------------------------------- build result
-    ranked: List[TrialResult] = []
-    for idx, t in enumerate(best_trials):
-        ranked.append(TrialResult(
-            rank=idx + 1,
-            trial=t['trial'],
-            params=t['params'],
-            fitness=t['fitness'],
-            dna=t['dna'],
-            training_metrics=t['training_metrics'],
-            testing_metrics=t['testing_metrics'],
-        ))
+    def rank_trials(trials_to_rank) -> List[TrialResult]:
+        ranked_trials: List[TrialResult] = []
+        for idx, trial in enumerate(trials_to_rank):
+            ranked_trials.append(TrialResult(
+                rank=idx + 1,
+                trial=trial['trial'],
+                params=trial['params'],
+                fitness=trial['fitness'],
+                usability=trial['usability'],
+                retention=trial['retention'],
+                consistency_ratio=trial['consistency_ratio'],
+                dna=trial['dna'],
+                training_metrics=trial['training_metrics'],
+                testing_metrics=trial['testing_metrics'],
+            ))
+        return ranked_trials
 
     return OptimizeReturn(
-        best_trials=ranked,
+        best_trials=rank_trials(best_trials),
+        best_usable_trials=rank_trials(best_usable_trials),
         total_trials=n_trials,
         completed_trials=completed_trials,
         objective_function=objective_function,
@@ -343,6 +385,7 @@ def print_optimize_summary(result: OptimizeReturn, show_params: bool = False) ->
     completed = result['completed_trials']
     total = result['total_trials']
     best_trials = result['best_trials']
+    best_usable_trials = result.get('best_usable_trials', [])
 
     # Map objective_function → metrics key (mirrors _update_best_candidates)
     mapping = {
@@ -364,11 +407,11 @@ def print_optimize_summary(result: OptimizeReturn, show_params: bool = False) ->
 
     print(f"\nCompleted {completed} / {total} trials  |  Objective: {objective_function}\n")
 
-    if not best_trials:
+    if not best_trials and not best_usable_trials:
         print("No profitable trials found.")
         return
 
-    # Column headers
+    # Fitness ranking
     train_hdr = f"Train {metric_label}"
     test_hdr = f"Test {metric_label}"
     last_col_hdr = "Params" if show_params else "DNA"
@@ -410,4 +453,52 @@ def print_optimize_summary(result: OptimizeReturn, show_params: bool = False) ->
     for row in rows:
         print("  ".join(cell.ljust(col_widths[i]) for i, cell in enumerate(row)))
 
+    print()
+
+    if not best_usable_trials:
+        print("No trials met the usability consistency limit.\n")
+        return
+
+    print("Top usability candidates\n")
+    usability_headers = [
+        "Rank",
+        "Trial",
+        "Usability",
+        "Retention",
+        "Consistency",
+        train_hdr,
+        test_hdr,
+        last_col_hdr,
+    ]
+    usability_rows = []
+    for trial in best_usable_trials:
+        train_val = trial['training_metrics'].get(metric_key)
+        test_val = trial['testing_metrics'].get(metric_key)
+        last_col_val = str(trial['params']) if show_params else trial['dna']
+        usability_rows.append([
+            f"#{trial['rank']}",
+            f"Trial {trial['trial']}",
+            f"{trial['usability']}",
+            f"{round(trial['retention'] * 100, 2)}%",
+            f"{trial['consistency_ratio']}",
+            f"{round(train_val, 4)}" if isinstance(train_val, (int, float)) else "N/A",
+            f"{round(test_val, 4)}" if isinstance(test_val, (int, float)) else "N/A",
+            last_col_val,
+        ])
+
+    usability_widths = [len(header) for header in usability_headers]
+    for row in usability_rows:
+        for idx, cell in enumerate(row):
+            usability_widths[idx] = max(usability_widths[idx], len(cell))
+
+    print("  ".join(
+        header.ljust(usability_widths[idx])
+        for idx, header in enumerate(usability_headers)
+    ))
+    print("  ".join("-" * width for width in usability_widths))
+    for row in usability_rows:
+        print("  ".join(
+            cell.ljust(usability_widths[idx])
+            for idx, cell in enumerate(row)
+        ))
     print()

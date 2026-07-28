@@ -84,6 +84,8 @@ def register_config_tools(mcp):
                         "optimization": {
                             "cpu_cores": int,
                             "best_candidates_count": int,
+                            "usability_candidates_count": int,
+                            "usability_consistency_limit": float,
                             "warm_up_candles": int,
                             "trials": int,
                             "exchange": {
@@ -452,6 +454,8 @@ def register_config_tools(mcp):
                 "config": {
                     "cpu_cores": int,              // CPU cores to use (default: 1)
                     "best_candidates_count": int,  // Number of best results to keep (default: 20)
+                    "usability_candidates_count": int, // Validation-ranked results (default: 30)
+                    "usability_consistency_limit": float, // Max train/test edge ratio (default: 1.75)
                     "warm_up_candles": int,        // Candles for indicator warm-up (default: 210)
                     "trials": int,                 // Total optimization trials (default: 200)
                     "exchange": {
@@ -496,6 +500,8 @@ def register_config_tools(mcp):
             - **cpu_cores**: Parallel processing cores (higher = faster but more resource intensive)
             - **trials**: Total parameter combinations to test (higher = more thorough but slower)
             - **best_candidates_count**: Number of top results to retain and analyze
+            - **usability_candidates_count**: Size of the independent validation ranking
+            - **usability_consistency_limit**: Maximum normalized train/test edge ratio
             - **objective_function**: Metric to optimize (sharpe, sortino, calmar ratios, max_drawdown)
             - **exchange**: Optimization-specific exchange settings (often more aggressive than backtest)
 

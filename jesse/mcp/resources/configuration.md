@@ -98,6 +98,8 @@ Retrieves optimization configuration settings.
     "optimization": {
     "cpu_cores": 1,
     "best_candidates_count": 20,
+    "usability_candidates_count": 30,
+    "usability_consistency_limit": 1.75,
     "warm_up_candles": 210,
     "trials": 200,
     "exchange": {
@@ -111,6 +113,12 @@ Retrieves optimization configuration settings.
     }
 }
 ```
+
+`best_candidates_count` controls the existing training-fitness ranking.
+`usability_candidates_count` controls the independent validation-usability
+ranking. `usability_consistency_limit` is the largest accepted normalized
+training/testing edge ratio and defaults to `1.75`. These usability settings do
+not affect the optimizer's objective or parameter sampling.
 
 ## Usage Examples
 

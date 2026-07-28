@@ -8,7 +8,7 @@ Workflow:
     1. create_optimization_draft(...)  -> returns session_id
     2. run_optimization(session_id)    -> fires the run, returns immediately
     3. poll get_optimization_session(session_id) until status == "finished"
-       (or "stopped"/"terminated"); read best_candidates for the tuned params.
+       (or "stopped"/"terminated"); compare the fitness and usability rankings.
 
 Requirements / gotchas:
     - The strategy MUST define a non-empty hyperparameters() list — otherwise there
@@ -52,6 +52,8 @@ def register_optimization_tools(mcp):
         objective_function: str = "sharpe",
         trials: int = 200,
         best_candidates_count: int = 20,
+        usability_candidates_count: int = 30,
+        usability_consistency_limit: float = 1.75,
         warm_up_candles: int = 210,
         fast_mode: bool = True,
         cpu_cores: int = None,
@@ -95,6 +97,10 @@ def register_optimization_tools(mcp):
             trials: Trials PER hyperparameter (default 200). Total trials =
                 n_hyperparameters * trials. Lower it (e.g. 20-50) for a quick run.
             best_candidates_count: How many top candidates to keep (default 20).
+            usability_candidates_count: How many independently ranked validation
+                candidates to keep (default 30).
+            usability_consistency_limit: Maximum normalized training/testing edge
+                ratio for usability eligibility (default 1.75).
             warm_up_candles: Warm-up candles before each window start (default 210).
             fast_mode: Faster, slightly less precise simulation (default True).
             cpu_cores: Worker count. Defaults to (cpu_count - 1, capped at 4).
@@ -117,6 +123,8 @@ def register_optimization_tools(mcp):
             objective_function=objective_function,
             trials=trials,
             best_candidates_count=best_candidates_count,
+            usability_candidates_count=usability_candidates_count,
+            usability_consistency_limit=usability_consistency_limit,
             warm_up_candles=warm_up_candles,
             fast_mode=fast_mode,
             cpu_cores=cpu_cores,
@@ -182,6 +190,14 @@ def register_optimization_tools(mcp):
                       "objective_metric": "train / test" },
                     ...
                   ],
+                  "best_usable_candidates": [     # independent validation ranking
+                    { "rank": "#1", "trial": "Trial N", "params": {...},
+                      "fitness": float, "usability": float,
+                      "retention": float, "consistency_ratio": float,
+                      "training_metrics": {...}, "testing_metrics": {...},
+                      "objective_metric": "train / test" },
+                    ...
+                  ],
                   "objective_curve": [...],
                   "exception": str | null,
                   "traceback": str | null
@@ -191,13 +207,14 @@ def register_optimization_tools(mcp):
             }
 
         Polling: status == "running" → keep polling (every ~20-30s; optimization is
-        slow). status == "finished" → read best_candidates (rank #1 is best by the
-        objective). status == "stopped" → read `exception` (e.g. missing candles, or
-        the strategy has no hyperparameters).
+        slow). status == "finished" → compare best_candidates (training fitness)
+        with best_usable_candidates (retained validation quality). status ==
+        "stopped" → read `exception` (e.g. missing candles, or the strategy has no
+        hyperparameters).
 
-        Interpreting results: compare each candidate's training_metrics vs
-        testing_metrics. A candidate that's strong in training but weak in testing is
-        overfit; prefer candidates that hold up out-of-sample.
+        Interpreting results: usability is never fed back into parameter sampling.
+        Once the testing window is used to select a DNA it is validation data, so
+        confirm the final candidate on a third untouched holdout.
         """
         return get_optimization_session_service(session_id)
 

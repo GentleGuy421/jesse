@@ -36,12 +36,14 @@ up on data they weren't tuned on?"
 | **Testing window** | `testing_start_date` → `testing_finish_date`. The out-of-sample period each candidate is re-evaluated on (not used for tuning). Conventionally `testing_start_date == training_finish_date` (contiguous), but any non-overlapping ranges are fine. |
 | **objective_function** | What to maximize. One of `sharpe` (default), `calmar`, `sortino`, `omega`, `serenity`, `smart sharpe`, `smart sortino`. |
 | **trials** | Trials **per hyperparameter**. Total trials = `n_hyperparameters × trials`. With 2 hyperparameters and `trials=200`, the optimizer runs 400 trials. Lower it (e.g. 20–50) for a quick exploratory run. |
-| **best_candidates** | The ranked top parameter sets, each with training AND testing metrics. |
+| **best_candidates** | The existing top parameter sets, ranked only by training fitness. This list drives neither testing nor usability back into the optimizer. |
+| **best_usable_candidates** | An independent top list ranked by retained train→test objective quality. It is a post-run selection aid and never controls parameter generation. |
 
-## Interpreting best_candidates (overfit detection)
+## Interpreting the two rankings
 
 Each finished session exposes `best_candidates`, ranked best-first by the
-objective on the training window. The critical read is **training vs testing**:
+objective on the training window, and `best_usable_candidates`, ranked by a
+separate usability score. The critical read is **training vs testing**:
 
 | Pattern | Verdict |
 |---|---|
@@ -57,9 +59,20 @@ Each candidate carries:
 - `objective_metric` — a convenient `"<train> / <test>"` summary on the chosen
   objective.
 
-**Don't just pick rank #1.** Rank is by *training* fitness; the right choice is
-the candidate whose **testing** metrics hold up best relative to its training
-metrics (smallest train→test degradation), among the strong performers.
+Usability compares normalized objective quality. For Sharpe, Calmar and Sortino,
+the neutral level is `0`; for Omega it is `1`, so Omega compares the edge above
+one rather than the raw ratio. A candidate enters the usability list only when
+its normalized training/testing consistency ratio is at most
+`usability_consistency_limit` (default `1.75`). Testing improvement is capped:
+an unexpectedly excellent testing result cannot compensate for weak training.
+
+The usability score is deliberately **not** fitness. It is never sent back to
+the optimizer and therefore does not change sampling, parallelism, or trial
+speed beyond a small constant-time calculation after each trial.
+
+Once candidates are selected using the testing window, that window has
+functionally become validation data. Confirm the final DNA on a third, untouched
+holdout period before deployment.
 
 ## Tool reference
 
@@ -74,6 +87,8 @@ Stages a draft you can then run.
 - `objective_function` — str (default `"sharpe"`; see list above)
 - `trials` — int, per hyperparameter (default 200)
 - `best_candidates_count` — int (default 20)
+- `usability_candidates_count` — int (default 30)
+- `usability_consistency_limit` — float (default 1.75; must be at least 1)
 - `warm_up_candles` — int (default 210)
 - `fast_mode` — bool (default True)
 - `cpu_cores` — int (default `cpu_count - 1`, capped at 4)
@@ -104,6 +119,12 @@ Fetch full details — the primary polling tool.
         "training_metrics": {"sharpe_ratio": 2.13, "total": 38, ...},
         "testing_metrics":  {"sharpe_ratio": 1.72, "total": 17, ...},
         "objective_metric": "2.13 / 1.72" }
+    ],
+    "best_usable_candidates": [
+      { "rank": "#1", "trial": "Trial 41",
+        "fitness": 0.39, "usability": 0.31,
+        "retention": 0.81, "consistency_ratio": 1.23,
+        "objective_metric": "1.96 / 1.59" }
     ],
     "objective_curve": [...],
     "exception": null, "traceback": null
@@ -163,7 +184,8 @@ If `completed_trials > 0`, estimate ETA as
 
 Status semantics:
 - `running` / `paused` → keep checking
-- `finished` → read `best_candidates`; report the train-vs-test verdict
+- `finished` → compare `best_candidates` with `best_usable_candidates`; report
+  the train-vs-test verdict and require a fresh holdout for the final choice
 - `stopped` → run failed; read `exception` (e.g. missing candles, or the strategy
   has no hyperparameters) and `get_optimization_logs(sid)`, then report it
 - `terminated` → user-initiated stop; report the partial state, don't retry
@@ -196,11 +218,12 @@ while True:
         break
     time.sleep(20)
 
-# 4. Pick the candidate that generalizes best (smallest train->test drop)
+# 4. Review the independent usability ranking, then validate on a fresh holdout
 session = s["data"]["session"]
 if status == "finished":
-    cands = session["best_candidates"]
-    # report rank #1 plus train-vs-test for the top few; flag overfit candidates
+    fitness_cands = session["best_candidates"]
+    usable_cands = session["best_usable_candidates"]
+    # Testing has now been used for selection; do not treat it as final proof.
 elif status == "stopped":
     # read session["exception"] / get_optimization_logs(sid); if missing candles,
     # import_candles() for both windows (~2 months before each start) then rerun_optimization(sid)

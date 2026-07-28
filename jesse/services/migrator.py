@@ -187,6 +187,7 @@ def _optimization_session(migrator):
         {'action': migration_actions.ADD, 'name': 'title', 'type': CharField(max_length=255, null=True)},
         {'action': migration_actions.ADD, 'name': 'description', 'type': TextField(null=True)},
         {'action': migration_actions.ADD, 'name': 'strategy_codes', 'type': TextField(null=True)},
+        {'action': migration_actions.ADD, 'name': 'best_usable_trials', 'type': TextField(null=True)},
     ]
 
     if 'optimizationsession' in database.db.get_tables():
